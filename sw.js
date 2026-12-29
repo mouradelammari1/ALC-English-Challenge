@@ -1,5 +1,5 @@
 /* ALC English Challenge: only this application scope is cached. */
-const BUILD='740f6d96b6dbd9';
+const BUILD='52793528416d11';
 const SCOPE=new URL(self.registration.scope);
 const PREFIX='alc-pwa:'+SCOPE.pathname+':';
 const CACHE=PREFIX+BUILD;
