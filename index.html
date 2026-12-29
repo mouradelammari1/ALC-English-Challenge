@@ -3291,20 +3291,28 @@ function alcTaskSummary(assignments,attempts,studentId){
  const completed=rows.filter(r=>r.attempts).length;return {rows,completed,total:rows.length,percent:rows.length?Math.round(completed/rows.length*100):0};
 }
 function alcCSV(rows){return rows.map(row=>row.map(value=>{let s=String(value??'');if(/^[=+@\-\t\r]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"';}).join(',')).join('\r\n');}
+// Parse Supabase callbacks without exposing tokens to the app router or UI.
+function alcAuthCallback(href){
+ const url=new URL(href),hash=url.hash.slice(1);
+ const marker=hash.search(/(?:^|[#?&])(?:access_token|refresh_token|error|error_code|code|token_hash)=/);
+ let parameters=marker>=0?new URLSearchParams(hash.slice(marker).replace(/^[#?&]+/,'')):null;
+ const keys=['access_token','refresh_token','provider_token','provider_refresh_token','expires_in','expires_at','token_type','type','error','error_code','error_description','code','token_hash'];
+ if(!parameters&&['access_token','refresh_token','error','error_code','code','token_hash'].some(key=>url.searchParams.has(key)))parameters=new URLSearchParams(url.search);
+ if(!parameters)return null;
+ for(const key of keys)url.searchParams.delete(key);
+ const clean=url.pathname+url.search+'#/account';
+ const access=parameters.get('access_token'),refresh=parameters.get('refresh_token'),expires=Number(parameters.get('expires_in')||3600);
+ if(parameters.has('error')||parameters.has('error_code')||!access||!refresh||!Number.isFinite(expires)||expires<=0)return {kind:'error',clean};
+ return {kind:'session',clean,tokens:{access_token:access,refresh_token:refresh,expires_at:Math.floor(Date.now()/1000)+expires,recovery:parameters.get('type')==='recovery'}};
+}
+function alcAuthRedirect(href){return new URL('./',href).href;}
 async function initALCClassroom({main,getBank,esc,rerender}){
- const $=id=>document.getElementById(id),sessionKey='alc-cloud-session:v1';let config=null,configError='',session=null,teacher=false,profile=null,refreshPromise=null,generation=0,renderId=0,active=null,recovering=false,syncing=false,notice='';
- const initialHash=location.hash;
- // Confirmation/recovery links come from Supabase; remove tokens from browser history immediately.
- let emailTokens=null;
- if(/^#(?:access_token|error|error_code)=/.test(initialHash)){
-  const fragment=new URLSearchParams(initialHash.slice(1));
-  if(fragment.get('access_token')&&fragment.get('refresh_token'))emailTokens={access_token:fragment.get('access_token'),refresh_token:fragment.get('refresh_token'),expires_at:Math.floor(Date.now()/1000)+Number(fragment.get('expires_in')||3600),recovery:fragment.get('type')==='recovery'};
-  notice=fragment.has('error_description')?'That email link is unavailable or expired. Request a new one.':emailTokens?.recovery?'Choose a new password.':emailTokens?'You are signed in.':'Your email has been confirmed. Sign in to continue.';
-  history.replaceState(null,'',location.pathname+location.search+'#/account');
- }
+ const $=id=>document.getElementById(id),sessionKey='alc-cloud-session:v1';let config=null,configError='',session=null,teacher=false,profile=null,refreshPromise=null,generation=0,renderId=0,active=null,recovering=false,syncing=false,notice='',callbackIssue=false,resetEmail='',resetAt=0,resetBusy=false;
+ const initialCallback=alcAuthCallback(location.href);
+ if(initialCallback)history.replaceState(null,'',initialCallback.clean);
  try{const response=await fetch('./classroom-config.json',{cache:'no-store',signal:AbortSignal.timeout(5000)});if(response.ok)config=alcCloudConfig(await response.json());}catch(e){configError=e.message;}
  try{session=JSON.parse(sessionStorage.getItem(sessionKey));if(!session?.user?.id||!session.access_token||!session.refresh_token)session=null;}catch{}
- if(!config)session=null;
+ if(!config)session=null;recovering=session?.recovery===true;
  function storeSession(){try{if(session)sessionStorage.setItem(sessionKey,JSON.stringify(session));else sessionStorage.removeItem(sessionKey);}catch{}}
  function currentUser(){return session?.user?.id||null;}
  function path(){return location.hash.slice(2).split('/').filter(Boolean);}
@@ -3313,7 +3321,7 @@ async function initALCClassroom({main,getBank,esc,rerender}){
  function authHeader(token){return {'apikey':config.key,...(token&&token!==config.key?{'Authorization':'Bearer '+token}:{}),'Content-Type':'application/json'};}
  async function request(url,options={}){
   const response=await fetch(url,{...options,signal:options.signal||AbortSignal.timeout(15000)});let value=null;try{value=await response.json();}catch{}
-  if(!response.ok){const error=Error(value?.msg||value?.message||value?.error_description||'The request could not be completed.');error.status=response.status;throw error;}return value;
+  if(!response.ok){const error=Error(value?.msg||value?.message||value?.error_description||'The request could not be completed.');error.status=response.status;error.code=value?.code||value?.error_code;throw error;}return value;
  }
  async function auth(endpoint,body,method='POST',token=null){if(!config)throw Error('Online classes have not been connected yet.');return request(config.url+'/auth/v1/'+endpoint,{method,headers:authHeader(token||config.key),...(body?{body:JSON.stringify(body)}:{})});}
  async function fresh(){
@@ -3333,7 +3341,25 @@ async function initALCClassroom({main,getBank,esc,rerender}){
   session.user=user;storeSession();const [roles,people]=await Promise.all([all('alc_teachers'),all('alc_profiles','select=*&user_id=eq.'+user.id)]);
   teacher=roles.some(r=>r.user_id===user.id);profile=people[0]||{user_id:user.id,display_name:'Student'};session.profile=profile;storeSession();
  }
- try{if(emailTokens&&config){const user=await auth('user',null,'GET',emailTokens.access_token);session={...emailTokens,user};recovering=emailTokens.recovery;storeSession();}if(session)await identity();}catch(e){if(!e.status&&session?.profile?.user_id===session?.user?.id){profile=session.profile;teacher=false;notice='Offline. Assigned results will sync after reconnecting.';}else{notice='Please sign in again. '+e.message;session=null;profile=null;teacher=false;storeSession();}}
+ async function acceptCallback(callback){
+  history.replaceState(null,'',callback.clean);const epoch=++generation;
+  session=null;teacher=false;profile=null;recovering=false;storeSession();callbackIssue=false;
+  if(callback.kind==='error'){callbackIssue=true;notice='That email link has expired or was already used. Request a new password reset and open only the newest email once.';return;}
+  if(!config){callbackIssue=true;notice='Connect to the internet and request a new password reset from this app.';return;}
+  try{const user=await auth('user',null,'GET',callback.tokens.access_token);if(epoch!==generation)return;
+   session={...callback.tokens,user};recovering=session.recovery;storeSession();await identity();if(epoch!==generation)return;
+   notice=recovering?'Choose and confirm your new ALC password.':'Your account is signed in.';
+  }catch{if(epoch!==generation)return;session=null;profile=null;teacher=false;recovering=false;storeSession();callbackIssue=true;notice='That email link is no longer valid. Request a new password reset and open only the newest email once.';}
+ }
+ try{if(initialCallback)await acceptCallback(initialCallback);else if(session)await identity();}catch(e){if(!e.status&&session?.profile?.user_id===session?.user?.id){profile=session.profile;teacher=false;notice='Offline. Assigned results will sync after reconnecting.';}else{notice='Please sign in again. '+e.message;session=null;profile=null;teacher=false;recovering=false;storeSession();}}
+ async function requestReset(email){
+  if(resetBusy)return;
+  if(resetEmail===email.toLowerCase()&&Date.now()-resetAt<60000)throw Error('Please wait one minute before requesting another reset email. Open only the newest email once.');
+  resetBusy=true;
+  try{await auth('recover?redirect_to='+encodeURIComponent(alcAuthRedirect(location.href)),{email});resetEmail=email.toLowerCase();resetAt=Date.now();callbackIssue=false;notice='If an account exists, a new password reset email will arrive shortly. Open only the newest email once.';}
+  catch(error){if(error.status===429){resetEmail=email.toLowerCase();resetAt=Date.now();throw Error('Please wait one minute before requesting another reset email. Open only the newest email once.');}throw error;}
+  finally{resetBusy=false;}
+ }
  // Queued attempts are keyed by account and persist offline. They are never reassigned after a login change.
  async function queueDB(){return new Promise((resolve,reject)=>{const r=indexedDB.open('alc-classroom-sync',1);r.onupgradeneeded=()=>r.result.createObjectStore('outbox',{keyPath:'id'});r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});}
  async function queueOp(kind,value){const db=await queueDB();try{return await new Promise((resolve,reject)=>{const tx=db.transaction('outbox',kind==='list'?'readonly':'readwrite'),store=tx.objectStore('outbox');let result;const r=kind==='list'?store.getAll():kind==='put'?store.put(value):store.delete(value);r.onsuccess=()=>result=r.result;tx.oncomplete=()=>resolve(result);tx.onerror=()=>reject(tx.error);});}finally{db.close();}}
@@ -3365,18 +3391,18 @@ async function initALCClassroom({main,getBank,esc,rerender}){
  function accountView(){
   if(!config){main.innerHTML=heading('Online classroom setup','Student accounts and shared class results are not connected yet.')+`<section class="alc-cloud-card"><h2>Keep practising</h2><p>Your existing activities and device progress still work. The teacher is setting up the free classroom service.</p><a class="ui-primary" href="#/">Return to activities</a></section>`;return;}
   if(signedIn()){
-   main.innerHTML=heading('Your account',profile.display_name)+`<section class="alc-cloud-card"><p>Signed in as ${esc(session.user.email||'')}.</p><form id="alc-name-form"><label class="ui-field">Name shown to your teacher<input name="display_name" value="${esc(profile.display_name)}" required maxlength="80" autocomplete="name"></label>${button('alc-save-name','Save name','ui-secondary')}</form>${recovering?`<form id="alc-reset-form"><label class="ui-field">New password<input type="password" name="password" minlength="8" required autocomplete="new-password"></label>${button('alc-reset-submit','Save new password')}</form>`:`<div class="alc-cloud-actions"><a class="ui-primary" href="${teacher?'#/teacher':'#/my-class'}">${teacher?'Open teacher dashboard':'Open my classes'}</a>${button('alc-sync','Sync pending results','ui-secondary')}${button('alc-signout','Sign out','ui-secondary')}</div><p class="muted">Your login is saved for this browser tab. Never share your password. Sign out on shared computers.</p>`}${message()}</section>`;
+   main.innerHTML=heading('Your account',profile.display_name)+`<section class="alc-cloud-card"><p>Signed in as ${esc(session.user.email||'')}.</p><form id="alc-name-form"><label class="ui-field">Name shown to your teacher<input name="display_name" value="${esc(profile.display_name)}" required maxlength="80" autocomplete="name"></label>${button('alc-save-name','Save name','ui-secondary')}</form>${recovering?`<form id="alc-reset-form"><label class="ui-field">New password<input type="password" name="password" minlength="8" required autocomplete="new-password"></label><label class="ui-field">Confirm new password<input type="password" name="password_confirm" minlength="8" required autocomplete="new-password"></label>${button('alc-reset-submit','Save new password')}</form>`:`<div class="alc-cloud-actions"><a class="ui-primary" href="${teacher?'#/teacher':'#/my-class'}">${teacher?'Open teacher dashboard':'Open my classes'}</a>${button('alc-sync','Sync pending results','ui-secondary')}${button('alc-signout','Sign out','ui-secondary')}</div><p class="muted">Your login is saved for this browser tab. Never share your password. Sign out on shared computers.</p>`}${message()}</section>`;
    $('alc-name-form').onsubmit=e=>{e.preventDefault();runForm(e.target,async()=>{const display_name=String(new FormData(e.target).get('display_name')).trim();if(!display_name)throw Error('Enter your name.');await api('alc_profiles?user_id=eq.'+currentUser(),{method:'PATCH',body:{display_name}});profile.display_name=display_name;session.profile=profile;storeSession();accountMessage('Your classroom name was saved.');});};
-   if(recovering)$('alc-reset-form').onsubmit=e=>{e.preventDefault();runForm(e.target,async()=>{await auth('user',{password:new FormData(e.target).get('password')},'PUT',await fresh());recovering=false;notice='Password updated.';accountView();accountMessage(notice);});};
-   else{$('alc-sync').onclick=async()=>{await flush();const count=(await pending()).length;accountMessage(count?`${count} result(s) still waiting to sync.`:'All pending results have synced.');};$('alc-signout').onclick=signOut;}return;
+   if(recovering)$('alc-reset-form').onsubmit=e=>{e.preventDefault();runForm(e.target,async()=>{const data=new FormData(e.target),password=data.get('password');if(password!==data.get('password_confirm'))throw Error('The two passwords must match.');await auth('user',{password},'PUT',await fresh());recovering=false;session.recovery=false;storeSession();callbackIssue=false;notice='Password updated. Use your new ALC password next time you sign in.';accountView();accountMessage(notice);});};
+   else{$('alc-sync').onclick=async()=>{await flush();const count=(await pending()).length;accountMessage(count?`${count} result(s) still waiting to sync.`:'All pending results have synced.');};$('alc-signout').onclick=signOut;}if(notice)accountMessage(notice,callbackIssue);return;
   }
-  main.innerHTML=heading('Welcome to your classroom','Sign in to join a class and share assigned activity results with your teacher.')+`<section class="alc-cloud-card alc-auth-card">${config.googleSignIn?`<a class="ui-primary alc-google-login" href="${esc(config.url+'/auth/v1/authorize?provider=google&redirect_to='+encodeURIComponent(new URL('./',location.href).href+'#/account'))}">Continue with Google</a>`:''}<div class="alc-auth-tabs"><button id="alc-tab-signin" class="ui-secondary" aria-pressed="true">Sign in</button><button id="alc-tab-signup" class="ui-secondary" aria-pressed="false">Create account</button></div><form id="alc-auth-form"><label class="ui-field" id="alc-name-field" hidden>Your name<input name="display_name" maxlength="80" autocomplete="name"></label><label class="ui-field">Email<input name="email" type="email" required autocomplete="email"></label><label class="ui-field">Password<input name="password" type="password" minlength="8" required autocomplete="current-password"></label><p class="muted">Use at least eight characters. Follow your center’s account guidance. Your teacher sees your class name, scores and task completions.</p>${button('alc-auth-submit','Sign in')}</form><button id="alc-forgot" class="ui-text-button">Forgot password?</button>${message()}</section>`;
+  main.innerHTML=heading('Welcome to your classroom','Sign in to join a class and share assigned activity results with your teacher.')+`<section class="alc-cloud-card alc-auth-card">${config.googleSignIn?`<a class="ui-primary alc-google-login" href="${esc(config.url+'/auth/v1/authorize?provider=google&redirect_to='+encodeURIComponent(alcAuthRedirect(location.href)))}">Continue with Google</a>`:''}<div class="alc-auth-tabs"><button id="alc-tab-signin" class="ui-secondary" aria-pressed="true">Sign in</button><button id="alc-tab-signup" class="ui-secondary" aria-pressed="false">Create account</button></div><form id="alc-auth-form"><label class="ui-field" id="alc-name-field" hidden>Your name<input name="display_name" maxlength="80" autocomplete="name"></label><label class="ui-field">Email<input name="email" type="email" required autocomplete="email"></label><label class="ui-field">Password<input name="password" type="password" minlength="8" required autocomplete="current-password"></label><p class="muted">Use at least eight characters. Follow your center’s account guidance. Your teacher sees your class name, scores and task completions.</p>${button('alc-auth-submit','Sign in')}</form><button id="alc-forgot" class="ui-text-button">Forgot password?</button>${message()}</section>`;
   let mode='signin';for(const tab of ['signin','signup'])$('alc-tab-'+tab).onclick=()=>{mode=tab;$('alc-name-field').hidden=mode!=='signup';$('alc-name-field').querySelector('input').required=mode==='signup';$('alc-auth-submit').textContent=mode==='signup'?'Create account':'Sign in';$('alc-auth-form').elements.password.autocomplete=mode==='signup'?'new-password':'current-password';for(const t of ['signin','signup'])$('alc-tab-'+t).setAttribute('aria-pressed',String(t===mode));accountMessage('');};
   $('alc-auth-form').onsubmit=e=>{e.preventDefault();runForm(e.target,async()=>{const data=new FormData(e.target),email=String(data.get('email')).trim(),password=data.get('password');
-   if(mode==='signup'){await auth('signup?redirect_to='+encodeURIComponent(new URL('./',location.href).href+'#/account'),{email,password,data:{display_name:String(data.get('display_name')).trim()}});e.target.reset();accountMessage('Check your email to confirm your account, then return here and sign in.');return;}
-   const result=await auth('token?grant_type=password',{email,password});generation++;session={...result,expires_at:result.expires_at||Math.floor(Date.now()/1000)+result.expires_in};storeSession();await identity();e.target.reset();notice='';await flush();location.hash=teacher?'#/teacher':'#/my-class';rerender();});};
-  $('alc-forgot').onclick=async()=>{const input=$('alc-auth-form').elements.email;if(!input.reportValidity()||!input.value)return;try{await auth('recover?redirect_to='+encodeURIComponent(new URL('./',location.href).href+'#/account'),{email:input.value.trim()});accountMessage('If an account exists, a password reset email will arrive shortly.');}catch(e){fail(e);}};
-  if(notice)accountMessage(notice);
+   if(mode==='signup'){await auth('signup?redirect_to='+encodeURIComponent(alcAuthRedirect(location.href)),{email,password,data:{display_name:String(data.get('display_name')).trim()}});e.target.reset();accountMessage('Check your email to confirm your account, then return here and sign in.');return;}
+   const result=await auth('token?grant_type=password',{email,password});generation++;callbackIssue=false;recovering=false;session={...result,expires_at:result.expires_at||Math.floor(Date.now()/1000)+result.expires_in};storeSession();await identity();e.target.reset();notice='';await flush();location.hash=teacher?'#/teacher':'#/my-class';rerender();});};
+  $('alc-forgot').onclick=async()=>{const input=$('alc-auth-form').elements.email;if(!input.reportValidity()||!input.value)return;const button=$('alc-forgot');button.disabled=true;try{await requestReset(input.value.trim());accountMessage(notice);}catch(e){fail(e);}finally{button.disabled=false;}};
+  if(notice)accountMessage(notice,callbackIssue);
  }
  async function signOut(){
   const old=session;generation++;renderId++;session=null;profile=null;teacher=false;active=null;recovering=false;storeSession();saveActive();notice='Signed out. Any unsynced results remain on this device for the same account.';location.hash='#/account';rerender();
@@ -3426,7 +3452,7 @@ async function initALCClassroom({main,getBank,esc,rerender}){
  function navigation(){if($('alc-account'))$('alc-account').querySelector('span').textContent=signedIn()?'My account':'Sign in';return `<a class="ui-nav-item" href="#/account">${classroomIcon('profile')}<span>${signedIn()?'My account':'Sign in'}</span></a><a class="ui-nav-item" href="#/my-class">${classroomIcon('courses')}<span>My classes & tasks</span></a>${teacher&&signedIn()?`<a class="ui-nav-item" href="#/teacher">${classroomIcon('teacher')}<span>Teacher dashboard</span></a>`:''}`;}
  const account=document.createElement('button');account.id='alc-account';account.className='ui-header-action';account.setAttribute('aria-label','Sign in or open classroom account');account.innerHTML=classroomIcon('profile')+'<span>Sign in</span>';account.onclick=()=>location.hash='#/account';document.querySelector('.ui-header-actions').append(account);
  window.addEventListener('online',()=>{flush();});flush();
- return {navigation,recordCompletion,decorate,handle(){renderId++;const p=path(),own=['account','my-class','teacher','task'].includes(p[0]);if(!own)return false;const id=renderId;loading();const work=p[0]==='account'?Promise.resolve(accountView()):p[0]==='my-class'?studentView(id):p[0]==='teacher'?teacherView(p[1],id):openTask(p[1],id);work.catch(error=>{if(id!==renderId)return;main.innerHTML=heading('Classroom unavailable','Check your connection or sign in again.')+message()+'<a class="ui-secondary" href="#/account">Open account</a>';fail(error);});return true;}};
+ return {navigation,recordCompletion,decorate,handle(){renderId++;const callback=alcAuthCallback(location.href);if(callback){const id=renderId;loading();acceptCallback(callback).then(()=>{if(id===renderId)rerender();});return true;}const p=path(),own=['account','my-class','teacher','task'].includes(p[0]);if(!own)return false;const id=renderId;loading();const work=p[0]==='account'?Promise.resolve(accountView()):p[0]==='my-class'?studentView(id):p[0]==='teacher'?teacherView(p[1],id):openTask(p[1],id);work.catch(error=>{if(id!==renderId)return;main.innerHTML=heading('Classroom unavailable','Check your connection or sign in again.')+message()+'<a class="ui-secondary" href="#/account">Open account</a>';fail(error);});return true;}};
 }
 
 
