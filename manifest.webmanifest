@@ -7,17 +7,54 @@
   "start_url": "./#/",
   "scope": "./",
   "display": "standalone",
-  "background_color": "#fbfaf6",
-  "theme_color": "#183d34",
-  "categories": ["education"],
+  "background_color": "#f7f9fd",
+  "theme_color": "#1b63ce",
+  "categories": [
+    "education"
+  ],
   "prefer_related_applications": false,
   "icons": [
-    {"src":"./alc-icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},
-    {"src":"./alc-icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},
-    {"src":"./alc-icon-maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}
+    {
+      "src": "./alc-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./alc-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./alc-icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
   ],
   "shortcuts": [
-    {"name":"Beginning 6","short_name":"Beginning 6","url":"./#/adults/beginning-6","icons":[{"src":"./alc-icon-192.png","sizes":"192x192"}]},
-    {"name":"Juniors 6","short_name":"Juniors 6","url":"./#/juniors/juniors-6","icons":[{"src":"./alc-icon-192.png","sizes":"192x192"}]}
+    {
+      "name": "Beginning 6",
+      "short_name": "Beginning 6",
+      "url": "./#/adults/beginning-6",
+      "icons": [
+        {
+          "src": "./alc-icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Juniors 6",
+      "short_name": "Juniors 6",
+      "url": "./#/juniors/juniors-6",
+      "icons": [
+        {
+          "src": "./alc-icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    }
   ]
 }
